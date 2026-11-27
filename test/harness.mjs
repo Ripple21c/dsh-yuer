@@ -14,7 +14,7 @@ if (!CLIENT_PATH) throw new Error('usage: node harness.mjs <client.js>');
 // ------------------------------------------------------------- environment --
 const createdStyles = [];
 const cleanups = [];
-const timers = { intervals: 0, timeouts: 0 };
+const timers = { intervals: 0, timeouts: 0, delays: [] };
 let pendingEffects = [];
 
 const documentStub = {
@@ -53,7 +53,7 @@ const RealSetTimeout = globalThis.setTimeout;
 const RealClearTimeout = globalThis.clearTimeout;
 const RealSetInterval = globalThis.setInterval;
 const RealClearInterval = globalThis.clearInterval;
-globalThis.setTimeout = (...args) => { timers.timeouts += 1; return RealSetTimeout(...args); };
+globalThis.setTimeout = (...args) => { timers.timeouts += 1; timers.delays.push(args[1]); return RealSetTimeout(...args); };
 globalThis.clearTimeout = (...args) => RealClearTimeout(...args);
 globalThis.setInterval = (...args) => { timers.intervals += 1; return RealSetInterval(...args); };
 globalThis.clearInterval = (...args) => RealClearInterval(...args);
@@ -225,6 +225,13 @@ async function expectLabel(wallet, bonus, expected) {
 await expectLabel({ currency: 'CNY', balance: '12345.678' }, [], '余额 ¥12,345.67');
 await expectLabel({ currency: 'CNY', balance: '0.001' }, [], '余额 <¥0.01');
 await expectLabel({ currency: 'CNY', balance: '0' }, [], '余额 ¥0.00');
+// Platform's balance grammar also allows scientific notation and an omitted
+// integer or fraction part; none of these may be dropped as malformed.
+await expectLabel({ currency: 'CNY', balance: '0E-16' }, [], '余额 ¥0.00');
+await expectLabel({ currency: 'CNY', balance: '.5' }, [], '余额 ¥0.50');
+await expectLabel({ currency: 'CNY', balance: '5.' }, [], '余额 ¥5.00');
+await expectLabel({ currency: 'CNY', balance: '1e-7' }, [], '余额 <¥0.01');
+await expectLabel({ currency: 'CNY', balance: '+3.2' }, [], '余额 ¥3.20');
 await expectLabel({ currency: 'USD', balance: '3.5' }, [{ currency: 'CNY', balance: '1' }], '余额 ¥1.00 + $3.50');
 await expectLabel({ currency: 'CNY', balance: '-0.5' }, [], '余额 -¥0.50');
 walletOverride = null;
@@ -263,9 +270,16 @@ ctx.get = () => undefined;
 remoteBehavior = 'ready';
 plugin.apply(ctx);
 const isolated = captured.options.inject().store;
+const delaysBefore = timers.delays.length;
 isolated.activate();
 await flush();
 assert.equal(isolated.getSnapshot().phase, 'idle', 'missing Remote stays idle');
+assert.equal(
+  timers.delays[timers.delays.length - 1],
+  60000,
+  'missing Remote arms the 60 s slow probe instead of a fast retry',
+);
+assert.ok(!timers.delays.slice(delaysBefore).includes(4000), 'no 4 s unavailable retry');
 assert.equal(render('zh', isolated), null, 'missing Remote stays hidden');
 ctx.get = originalGet;
 remoteBehavior = 'transport';
@@ -277,7 +291,8 @@ isolated.dispose();
 
 // Unmount stops polling; a second mount restarts it.
 store.deactivate();
-assert.equal(timers.intervals, 2, 'one interval per store, two stores created');
+assert.equal(timers.intervals, 0, 'polling uses a setTimeout chain, not setInterval');
+assert.ok(timers.timeouts > 0, 'poll timers were scheduled via setTimeout');
 store.activate();
 store.deactivate();
 store.dispose();

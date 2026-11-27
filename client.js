@@ -10,6 +10,15 @@
  * account grant or the dock slot itself is absent, the pill stays hidden
  * instead of disturbing the dock. A late-arriving Remote is picked up through
  * `ctx.inject`, a completed turn through the optional `useProjection` prop.
+ *
+ * Energy notes:
+ * - The last successful read is cached in localStorage; a fresh mount renders
+ *   that value immediately (marked `data-cached`) instead of waiting for the
+ *   first round-trip.
+ * - Polling is a setTimeout chain, not setInterval. The delay doubles each time
+ *   the balance is unchanged (up to 16x) and resets on change, on a completed
+ *   turn, on focus/visibility, and on manual click. Hidden pages keep no timer
+ *   at all; a slow connection (saveData / 2g / 3g) doubles the base delay.
  */
 window.__ModuleLoader__.load({
   id: 'dsh-account-balance-pill',
@@ -22,14 +31,20 @@ window.__ModuleLoader__.load({
     const SLOT = 'conversation.composer.dock';
     const STYLE_ID = 'dsh-account-balance-pill/Pill.module.css';
 
-    const DEFAULT_INTERVAL_MS = 30000;
+    const DEFAULT_INTERVAL_MS = 120000;
     const MIN_INTERVAL_MS = 5000;
     const MAX_INTERVAL_MS = 3600000;
     const MIN_REQUEST_SPACING_MS = 3000;
-    const FRESH_MS = 15000;
+    const MANUAL_REFRESH_THROTTLE_MS = 800;
+    const UNAVAILABLE_RETRY_MS = 60000;
+    const FRESH_MS = 60000;
     const RETRY_BASE_MS = 4000;
     const RETRY_MAX_MS = 60000;
     const TURN_DEBOUNCE_MS = 1500;
+    const BACKOFF_STABLE_TICKS_MAX = 4;
+    const SLOW_NETWORK_MULTIPLIER = 2;
+    const CACHE_KEY = 'dsh-account-balance-pill:cache:v1';
+    const CACHE_TTL_MS = 60 * 60 * 1000;
 
     // ---------------------------------------------------------------- text --
     // Registered into the Client locale service under `accountBalance`.
@@ -42,6 +57,7 @@ window.__ModuleLoader__.load({
         updatedAt: '更新于 {time}',
         refresh: '点击刷新',
         failed: '余额读取失败，正在重试',
+        cachedHint: '显示上次缓存值，正在刷新',
       },
       en: {
         label: 'Balance',
@@ -51,12 +67,15 @@ window.__ModuleLoader__.load({
         updatedAt: 'Updated {time}',
         refresh: 'Click to refresh',
         failed: 'Balance read failed, retrying',
+        cachedHint: 'Showing cached value, refreshing',
       },
     };
 
     // --------------------------------------------------------------- style --
     // `data-plugin` marks the tag as owned by this module: the loader claims,
-    // inventories and removes package styles with the plugin.
+    // inventories and removes package styles with the plugin. The tag is
+    // inserted inside `apply` so its lifetime follows the plugin, and an
+    // existing tag is refreshed so a hot update cannot keep stale CSS.
     const css = [
       '.dsabp-anchor{display:inline-flex;min-width:0;font-size:calc(var(--dsh-content-font-size-secondary,13px) - 1px);line-height:calc(20px + var(--dsh-content-font-delta-secondary,0px));}',
       '.dsabp-pill{box-sizing:border-box;display:inline-flex;align-items:center;gap:6px;padding:1px 8px;max-width:100%;border:none;background:0 0;border-radius:var(--dsw-radius-sm,4px);color:var(--dsw-alias-label-tertiary,#8b8b8b);font:inherit;font-variant-numeric:tabular-nums;line-height:inherit;white-space:nowrap;cursor:pointer}',
@@ -64,20 +83,37 @@ window.__ModuleLoader__.load({
       '.dsabp-pill:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#4d6bfe));outline-offset:2px}',
       '.dsabp-pill[data-stale="true"]{opacity:.55}',
       '.dsabp-pill[data-busy="true"]{opacity:.75}',
+      '.dsabp-pill[data-cached="true"]{opacity:.75}',
       '.dsabp-icon{flex:none;width:14px;height:14px}',
       '.dsabp-label{overflow:hidden;text-overflow:ellipsis;min-width:0}',
     ].join('');
 
-    if (typeof document !== 'undefined' && document.querySelector('style[data-plugin-css=' + JSON.stringify(STYLE_ID) + ']') === null) {
+    /** Insert a fresh package style tag; the returned disposer removes this one. */
+    function installStyles() {
+      if (typeof document === 'undefined') return () => {};
+      const selector = 'style[data-plugin-css=' + JSON.stringify(STYLE_ID) + ']';
+      const previous = document.querySelector(selector);
+      if (previous !== null && previous.parentNode !== null && previous.parentNode !== undefined) {
+        previous.parentNode.removeChild(previous);
+      }
       const tag = document.createElement('style');
       tag.dataset.plugin = 'dsh-account-balance-pill';
       tag.dataset.pluginCss = STYLE_ID;
       tag.textContent = css;
       document.head.appendChild(tag);
+      return () => {
+        if (tag.parentNode !== null && tag.parentNode !== undefined) tag.parentNode.removeChild(tag);
+      };
     }
 
     // ------------------------------------------------------------ formatting --
     const CURRENCY_SYMBOLS = { CNY: '¥', USD: '$' };
+
+    // Platform's balance grammar (the one big.js accepts): optional sign,
+    // omitted integer or fraction part, and a decimal exponent. The account
+    // Remote preserves the original string, so `0E-16`, `.5` and `5.` are all
+    // valid balances and must not be dropped as malformed.
+    const DECIMAL_GRAMMAR = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
     /** Group the integer digits of a plain decimal string. */
     function addCommas(text) {
@@ -120,7 +156,9 @@ window.__ModuleLoader__.load({
     /** Build one display string from a summed decimal value. */
     function formatTotal(entry) {
       const symbol = CURRENCY_SYMBOLS[entry.currency];
-      const raw = Number.isFinite(entry.value) ? entry.value.toFixed(6) : '0';
+      // Twelve fraction digits keep sub-cent sums visible long enough for
+      // formatAmount to render `<0.01` instead of rounding them to zero.
+      const raw = Number.isFinite(entry.value) ? entry.value.toFixed(12) : '0';
       return formatAmount(raw, symbol === undefined ? entry.currency + ' ' : symbol);
     }
 
@@ -134,7 +172,7 @@ window.__ModuleLoader__.load({
         const currency = typeof wallet.currency === 'string' ? wallet.currency.toUpperCase() : '';
         if (!/^[A-Z]{3}$/.test(currency)) continue;
         const raw = typeof wallet.balance === 'string' ? wallet.balance.trim() : typeof wallet.balance === 'number' ? String(wallet.balance) : '';
-        if (!/^-?\d+(?:\.\d+)?$/.test(raw)) continue;
+        if (!DECIMAL_GRAMMAR.test(raw)) continue;
         result.push({ currency, balance: raw });
       }
       return result;
@@ -215,10 +253,49 @@ window.__ModuleLoader__.load({
      * instances and only reads while at least one pill is mounted.
      */
     function createStore(ctx) {
-      let snapshot = Object.freeze({ phase: 'idle', wallets: [], bonusWallets: [], updatedAt: 0, busy: false, error: false });
+      // ---------------------------------------------------------- cache --
+      const readCache = () => {
+        try {
+          if (typeof window === 'undefined' || window.localStorage === undefined) return null;
+          const raw = window.localStorage.getItem(CACHE_KEY);
+          if (raw === null) return null;
+          const parsed = JSON.parse(raw);
+          if (parsed === null || typeof parsed !== 'object') return null;
+          if (typeof parsed.updatedAt !== 'number' || parsed.updatedAt <= 0) return null;
+          if (CACHE_TTL_MS > 0 && Date.now() - parsed.updatedAt > CACHE_TTL_MS) return null;
+          const wallets = normalizeWallets(parsed.wallets);
+          const bonusWallets = normalizeWallets(parsed.bonusWallets);
+          if (wallets.length === 0 && bonusWallets.length === 0) return null;
+          return { wallets, bonusWallets, updatedAt: parsed.updatedAt };
+        } catch (error) {
+          return null;
+        }
+      };
+
+      const writeCache = (next) => {
+        try {
+          if (typeof window === 'undefined' || window.localStorage === undefined) return;
+          if (next === null) {
+            window.localStorage.removeItem(CACHE_KEY);
+            return;
+          }
+          window.localStorage.setItem(CACHE_KEY, JSON.stringify({
+            wallets: next.wallets,
+            bonusWallets: next.bonusWallets,
+            updatedAt: next.updatedAt,
+          }));
+        } catch (error) {
+          /* private mode / quota: degrade silently */
+        }
+      };
+
+      const cached = readCache();
+      let snapshot = Object.freeze(cached === null
+        ? { phase: 'idle', wallets: [], bonusWallets: [], updatedAt: 0, busy: false, error: false, cached: false }
+        : { phase: 'ready', wallets: cached.wallets, bonusWallets: cached.bonusWallets, updatedAt: cached.updatedAt, busy: false, error: false, cached: true });
+
       const listeners = new Set();
-      let intervalTimer = null;
-      let retryTimer = null;
+      let readTimer = null;
       let turnTimer = null;
       let visibilityHandler = null;
       let focusHandler = null;
@@ -228,6 +305,7 @@ window.__ModuleLoader__.load({
       let lastAttemptAt = 0;
       let lastSuccessAt = 0;
       let failures = 0;
+      let stableTicks = 0;
       let lastSteps = -1;
       let loggedUnavailable = false;
 
@@ -328,29 +406,79 @@ window.__ModuleLoader__.load({
         return { kind: 'ready', wallets: normalizeWallets(value.value), bonusWallets: normalizeWallets(value.bonusWallets) };
       };
 
-      const clearRetry = () => {
-        if (retryTimer !== null) {
-          window.clearTimeout(retryTimer);
-          retryTimer = null;
+      const sameWallets = (left, right) => {
+        if (left.length !== right.length) return false;
+        for (let index = 0; index < left.length; index += 1) {
+          if (left[index].currency !== right[index].currency || left[index].balance !== right[index].balance) return false;
+        }
+        return true;
+      };
+
+      const isHidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
+
+      const retryDelay = () => Math.min(RETRY_MAX_MS, RETRY_BASE_MS * Math.pow(2, Math.min(Math.max(failures - 1, 0), 4)));
+
+      const computeDelay = () => {
+        const base = readIntervalOption();
+        const factor = Math.pow(2, Math.min(stableTicks, BACKOFF_STABLE_TICKS_MAX));
+        let delay = Math.min(MAX_INTERVAL_MS, base * factor);
+        try {
+          const connection = typeof navigator === 'undefined' ? undefined : navigator.connection;
+          if (connection !== null && connection !== undefined) {
+            const slow = connection.saveData === true
+              || connection.effectiveType === 'slow-2g'
+              || connection.effectiveType === '2g'
+              || connection.effectiveType === '3g';
+            if (slow) delay = Math.min(MAX_INTERVAL_MS, delay * SLOW_NETWORK_MULTIPLIER);
+          }
+        } catch (error) {
+          /* keep the computed delay */
+        }
+        return delay;
+      };
+
+      const stopReadTimer = () => {
+        if (readTimer !== null) {
+          window.clearTimeout(readTimer);
+          readTimer = null;
         }
       };
 
-      const scheduleRetry = (delayOverride) => {
-        clearRetry();
-        if (disposed) return;
-        const backoff = RETRY_BASE_MS * Math.pow(2, Math.min(failures, 4));
-        const delay = typeof delayOverride === 'number' ? delayOverride : Math.min(RETRY_MAX_MS, backoff);
-        retryTimer = window.setTimeout(() => {
-          retryTimer = null;
-          refresh('retry');
-        }, delay);
+      const stopTurnTimer = () => {
+        if (turnTimer !== null) {
+          window.clearTimeout(turnTimer);
+          turnTimer = null;
+        }
+      };
+
+      /**
+       * The single scheduler: at most one pending read at a time. A successful
+       * read arms the next poll, a failure arms the retry backoff, and a
+       * missing Remote arms a slow probe (the `ctx.inject` wake still reacts
+       * immediately when it appears). A hidden page keeps no timer at all.
+       */
+      const scheduleRead = (delay) => {
+        if (disposed || activeCount === 0) return;
+        stopReadTimer();
+        if (isHidden()) return;
+        readTimer = window.setTimeout(() => {
+          readTimer = null;
+          if (disposed || isHidden()) return;
+          refresh('timer');
+        }, Math.max(0, delay));
       };
 
       const refresh = (reason) => {
-        if (disposed) return Promise.resolve();
+        if (disposed || activeCount === 0) return Promise.resolve();
         if (inflight !== null) return inflight;
         const now = Date.now();
-        if (reason !== 'manual' && now - lastAttemptAt < MIN_REQUEST_SPACING_MS) return Promise.resolve();
+        if (reason === 'manual') {
+          stableTicks = 0;
+        } else if (reason !== 'wake' && now - lastAttemptAt < MIN_REQUEST_SPACING_MS) {
+          // Never shorten a longer pending delay; only fill an empty slot.
+          if (readTimer === null) scheduleRead(MIN_REQUEST_SPACING_MS - (now - lastAttemptAt));
+          return Promise.resolve();
+        }
         lastAttemptAt = now;
         inflight = (async () => {
           publish({ busy: true });
@@ -360,8 +488,9 @@ window.__ModuleLoader__.load({
             if (outcome.kind === 'ready') {
               failures = 0;
               lastSuccessAt = Date.now();
-              clearRetry();
               const funds = outcome.wallets.length > 0 || outcome.bonusWallets.length > 0;
+              const changed = !sameWallets(snapshot.wallets, outcome.wallets) || !sameWallets(snapshot.bonusWallets, outcome.bonusWallets);
+              stableTicks = changed ? 0 : Math.min(stableTicks + 1, BACKOFF_STABLE_TICKS_MAX);
               publish({
                 phase: funds ? 'ready' : 'empty',
                 wallets: outcome.wallets,
@@ -369,26 +498,32 @@ window.__ModuleLoader__.load({
                 updatedAt: lastSuccessAt,
                 busy: false,
                 error: false,
+                cached: false,
               });
+              if (funds) writeCache({ wallets: outcome.wallets, bonusWallets: outcome.bonusWallets, updatedAt: lastSuccessAt });
+              else writeCache(null);
+              scheduleRead(computeDelay());
             } else if (outcome.kind === 'empty') {
               failures = 0;
               lastSuccessAt = Date.now();
-              clearRetry();
-              publish({ phase: 'empty', wallets: [], bonusWallets: [], updatedAt: lastSuccessAt, busy: false, error: false });
+              stableTicks = 0;
+              publish({ phase: 'empty', wallets: [], bonusWallets: [], updatedAt: lastSuccessAt, busy: false, error: false, cached: false });
+              writeCache(null);
+              scheduleRead(computeDelay());
             } else if (outcome.kind === 'unavailable') {
               publish({ busy: false });
-              scheduleRetry(RETRY_BASE_MS);
+              scheduleRead(UNAVAILABLE_RETRY_MS);
             } else {
               failures += 1;
-              publish({ phase: snapshot.wallets.length > 0 || snapshot.bonusWallets.length > 0 ? 'ready' : 'error', busy: false, error: true });
-              scheduleRetry();
+              publish({ phase: snapshot.wallets.length > 0 || snapshot.bonusWallets.length > 0 ? 'ready' : 'error', busy: false, error: true, cached: false });
+              scheduleRead(retryDelay());
               if (failures === 1) console.warn('[account-balance-pill] balance read failed', failures);
             }
           } catch (error) {
             if (disposed) return;
             failures += 1;
-            publish({ phase: snapshot.wallets.length > 0 || snapshot.bonusWallets.length > 0 ? 'ready' : 'error', busy: false, error: true });
-            scheduleRetry();
+            publish({ phase: snapshot.wallets.length > 0 || snapshot.bonusWallets.length > 0 ? 'ready' : 'error', busy: false, error: true, cached: false });
+            scheduleRead(retryDelay());
             if (failures === 1) console.warn('[account-balance-pill] balance read failed', error);
           } finally {
             inflight = null;
@@ -397,37 +532,28 @@ window.__ModuleLoader__.load({
         return inflight;
       };
 
-      const startTimers = () => {
-        if (intervalTimer !== null) return;
-        const intervalMs = readIntervalOption();
-        intervalTimer = window.setInterval(() => {
-          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-          refresh('interval');
-        }, intervalMs);
-      };
-
       const stopTimers = () => {
-        if (intervalTimer !== null) {
-          window.clearInterval(intervalTimer);
-          intervalTimer = null;
-        }
-        clearRetry();
-        if (turnTimer !== null) {
-          window.clearTimeout(turnTimer);
-          turnTimer = null;
-        }
+        stopReadTimer();
+        stopTurnTimer();
       };
 
       const attachListeners = () => {
         if (typeof document !== 'undefined' && visibilityHandler === null) {
           visibilityHandler = () => {
-            if (document.visibilityState === 'visible' && Date.now() - lastSuccessAt > FRESH_MS) refresh('visible');
+            if (isHidden()) {
+              stopTimers();
+              return;
+            }
+            if (Date.now() - lastSuccessAt > FRESH_MS) refresh('visible');
+            else if (readTimer === null) scheduleRead(computeDelay());
           };
           document.addEventListener('visibilitychange', visibilityHandler);
         }
         if (typeof window !== 'undefined' && focusHandler === null) {
           focusHandler = () => {
+            if (isHidden()) return;
             if (Date.now() - lastSuccessAt > FRESH_MS) refresh('focus');
+            else if (readTimer === null) scheduleRead(computeDelay());
           };
           window.addEventListener('focus', focusHandler);
         }
@@ -449,7 +575,6 @@ window.__ModuleLoader__.load({
         activeCount += 1;
         if (activeCount > 1) return;
         attachListeners();
-        startTimers();
         refresh('mount');
       };
 
@@ -470,7 +595,8 @@ window.__ModuleLoader__.load({
         }
         if (steps === lastSteps) return;
         lastSteps = steps;
-        if (turnTimer !== null) return;
+        stableTicks = 0;
+        if (turnTimer !== null || isHidden()) return;
         turnTimer = window.setTimeout(() => {
           turnTimer = null;
           refresh('turn');
@@ -479,7 +605,7 @@ window.__ModuleLoader__.load({
 
       /** Called when the account Remote arrives: read right away instead of at the next tick. */
       const wake = () => {
-        if (disposed || activeCount === 0) return;
+        if (disposed || activeCount === 0 || isHidden()) return;
         refresh('wake');
       };
 
@@ -527,7 +653,9 @@ window.__ModuleLoader__.load({
       );
     }
 
-    const FALLBACK_SNAPSHOT = Object.freeze({ phase: 'idle', wallets: [], bonusWallets: [], updatedAt: 0, busy: false, error: false });
+    const FALLBACK_SNAPSHOT = Object.freeze({ phase: 'idle', wallets: [], bonusWallets: [], updatedAt: 0, busy: false, error: false, cached: false });
+    // Guards against repeated clicks while the first manual read is settling.
+    let lastManualClickAt = 0;
     const FALLBACK_STORE = Object.freeze({
       subscribe() {
         return () => {};
@@ -591,6 +719,7 @@ window.__ModuleLoader__.load({
       if (main.length > 0) titleParts.push(text('toppedUp') + ' ' + joinAmounts(main));
       if (grantedShown.length > 0) titleParts.push(text('granted') + ' ' + joinAmounts(grantedShown));
       if (snapshot.updatedAt > 0) titleParts.push(text('updatedAt', { time: formatClock(snapshot.updatedAt) }));
+      if (snapshot.cached) titleParts.push(text('cachedHint'));
       if (snapshot.error) titleParts.push(text('failed'));
       titleParts.push(text('refresh'));
       const tooltip = titleParts.join(' · ');
@@ -607,7 +736,11 @@ window.__ModuleLoader__.load({
             'aria-label': tooltip,
             'data-stale': snapshot.error ? 'true' : undefined,
             'data-busy': snapshot.busy ? 'true' : undefined,
+            'data-cached': snapshot.cached ? 'true' : undefined,
             onClick: () => {
+              const now = Date.now();
+              if (now - lastManualClickAt < MANUAL_REFRESH_THROTTLE_MS) return;
+              lastManualClickAt = now;
               store.refresh('manual');
             },
           },
@@ -648,6 +781,7 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
+        ctx.effect(installStyles, 'account-balance-pill: styles');
         const store = createStore(ctx);
         ctx.effect(
           () => () => {

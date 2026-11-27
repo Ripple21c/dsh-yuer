@@ -1,15 +1,15 @@
 {
   "name": "dsh-account-balance-pill",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "type": "module",
   "description": "DSH plugin: shows the DeepSeek account's remaining balance in the composer bottom bar.",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/azkbzxf/dsh-account-balance-pill.git"
+    "url": "git+https://github.com/Ripple21c/dsh-yuer.git"
   },
-  "homepage": "https://github.com/azkbzxf/dsh-account-balance-pill#readme",
+  "homepage": "https://github.com/Ripple21c/dsh-yuer#readme",
   "keywords": [
     "dsh",
     "dsh-plugin",
